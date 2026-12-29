@@ -1,5 +1,7 @@
 # BloodPack
 
+[![BloodPkg](https://bloodpkg.org/badge/madewithblood/bloodpack.svg)](https://bloodpkg.org/pkg/madewithblood/bloodpack/)
+
 **Pack any repository or directory into token-efficient LLM context — a single tiny binary written in [Blood](https://github.com/anomalyco/blood).**
 
 BloodPack is a fast, zero-dependency alternative to Repomix / gitingest / code2prompt for AI coding agents. It walks a directory, respects `.gitignore`, skips binaries/generated files, redacts common secrets, and outputs clean Markdown or JSON. It works as a **CLI**, an **MCP server**, or a **Blood library**.
