@@ -25,7 +25,7 @@ bloodpack . -o context.md
 bloodpack ./src --max-tokens 50000 --json
 ```
 
-Repo: https://github.com/sourabhjagga/bloodpack (MIT). Early v0.1 — feedback welcome, especially on secret redaction and ignore rules. Root `.gitignore` only; nested gitignores and AST-aware chunking are next.
+Repo: https://github.com/madewithblood/bloodpack (MIT). Early v0.1 — feedback welcome, especially on secret redaction and ignore rules. Root `.gitignore` only; nested gitignores and AST-aware chunking are next.
 
 ## Reddit (r/LocalLLaMA, r/selfhosted, r/ClaudeAI)
 
@@ -51,7 +51,7 @@ BloodPack turns a repository into a token-friendly Markdown or JSON context file
 
 ## X / Twitter thread
 
-1/ I built BloodPack: pack any repo into token-efficient LLM context in one tiny binary, written in Blood. CLI + MCP server + library. MIT. https://github.com/sourabhjagga/bloodpack
+1/ I built BloodPack: pack any repo into token-efficient LLM context in one tiny binary, written in Blood. CLI + MCP server + library. MIT. https://github.com/madewithblood/bloodpack
 
 2/ `bloodpack . -o context.md` → file tree + code blocks + token estimates. Respects .gitignore, skips node_modules/binaries/lockfiles, redacts secrets by default.
 
@@ -60,12 +60,12 @@ BloodPack turns a repository into a token-friendly Markdown or JSON context file
 4/ Early v0.1 — looking for feedback on ignore rules, secret redaction, and AST-aware chunking. Next: nested .gitignore, include/exclude globs, tokenizer options, benchmarks.
 
 ## Launch checklist
-- [ ] Create v0.1.0 tag and verify GitHub Release binaries + SHA256SUMS.txt
+- [ ] Create v0.1.1 tag and verify GitHub Release binaries + SHA256SUMS.txt
 - [ ] Verify GHCR multi-arch image is public
 - [ ] Update Homebrew formula checksums from SHA256SUMS.txt
 - [ ] Post Show HN (morning US time), Reddit, Product Hunt, X
 - [ ] Pin a comment with installation one-liners:
-  - `curl -fsSL https://raw.githubusercontent.com/sourabhjagga/bloodpack/main/install.sh | sh`
-  - `docker run --rm -v "$PWD:/src:ro" ghcr.io/sourabhjagga/bloodpack /src`
+  - `curl -fsSL https://raw.githubusercontent.com/madewithblood/bloodpack/main/install.sh | sh`
+  - `docker run --rm -v "$PWD:/src:ro" ghcr.io/madewithblood/bloodpack /src`
   - `./bloodpack mcp`
 - [ ] Watch issues for false-positive redactions / ignore bugs

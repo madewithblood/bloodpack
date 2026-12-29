@@ -1,6 +1,6 @@
 namespace bloodpack
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.1.1"
 
 pub struct PackOptions {
     pub root: str = "."

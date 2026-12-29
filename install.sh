@@ -2,7 +2,7 @@
 # BloodPack installer — downloads the latest release binary and verifies its checksum.
 set -eu
 
-REPO="${BLOODPACK_REPO:-sourabhjagga/bloodpack}"
+REPO="${BLOODPACK_REPO:-madewithblood/bloodpack}"
 INSTALL_DIR="${BLOODPACK_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${BLOODPACK_VERSION:-}"
 

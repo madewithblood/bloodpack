@@ -1,6 +1,6 @@
 Package {
     name: "bloodpack"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bloodpack.main"
     toolchain: "0.0.25"
     deps: [Dep { name: "mcp", source: .Blood }, Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }]
