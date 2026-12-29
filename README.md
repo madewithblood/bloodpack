@@ -24,7 +24,29 @@ BloodPack is a fast, zero-dependency alternative to Repomix / gitingest / code2p
 - MCP stdio server exposing `pack_repository` for Claude Code / Codex / OpenCode / Cursor
 - No network access, no runtime dependencies
 
-## Quick start
+## Install
+
+### Install script (Linux x86_64/arm64, macOS arm64)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sourabhjagga/bloodpack/main/install.sh | sh
+```
+
+The installer downloads the latest GitHub Release binary, verifies `SHA256SUMS.txt`, and installs to `~/.local/bin/bloodpack` (override with `BLOODPACK_INSTALL_DIR`).
+
+### Homebrew (tap from this repo)
+
+```sh
+brew tap sourabhjagga/bloodpack https://github.com/sourabhjagga/bloodpack
+brew install bloodpack
+```
+
+### Docker
+
+```sh
+docker run --rm -v "$PWD:/src:ro" ghcr.io/sourabhjagga/bloodpack /src --max-tokens 50000
+docker run --rm -i ghcr.io/sourabhjagga/bloodpack mcp   # MCP over stdio
+```
 
 ### Build from source
 
@@ -36,7 +58,7 @@ blood test
 blood build -o bloodpack
 ```
 
-Or use the Docker builder (installs Blood 0.0.25, Clang, LLD):
+Or build the Docker image locally (installs Blood 0.0.25, Clang, LLD):
 
 ```sh
 docker build -t bloodpack .
@@ -114,7 +136,7 @@ The tool returns the packed Markdown/JSON as text content.
 Add the package to a Blood workspace/package:
 
 ```sh
-blood pkg add github:<owner>/bloodpack@v0.1.0
+blood pkg add github:sourabhjagga/bloodpack@v0.1.0
 ```
 
 Public API (namespace `bloodpack`):
@@ -172,6 +194,13 @@ blood lint
 ```
 
 Tests cover glob matching, secret redaction (tokens, assignments, PEM), language/token helpers, temporary-directory packing with `.gitignore` + redaction, and JSON/Markdown rendering. The MCP server is tested over stdio (`initialize` → `tools/list` → `tools/call`).
+
+## Links
+
+- GitHub: https://github.com/sourabhjagga/bloodpack
+- Releases: https://github.com/sourabhjagga/bloodpack/releases
+- Container image: `ghcr.io/sourabhjagga/bloodpack`
+- Launch notes: [docs/launch-post.md](docs/launch-post.md)
 
 ## License
 
