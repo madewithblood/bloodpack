@@ -1,0 +1,774 @@
+namespace bloodpack
+
+const VERSION: str = "0.1.0"
+
+pub struct PackOptions {
+    pub root: str = "."
+    pub output: str = ""
+    pub max_tokens: u64 = 0
+    pub max_file_bytes: u64 = 1_000_000
+    pub redact: bool = true
+    pub include_hidden: bool = false
+    pub format: str = "markdown"
+}
+
+struct IgnoreRule {
+    pattern: str
+    negated: bool
+    dir_only: bool
+}
+
+struct WalkResult {
+    files: Vec<str>
+    skipped: Vec<SkippedFile>
+    ignored_count: u64
+}
+
+pub struct RedactResult {
+    pub text: str
+    pub count: u64
+}
+
+@derive(std.Json)
+pub struct PackFile {
+    pub path: str
+    pub language: str
+    pub bytes: u64
+    pub lines: u64
+    pub estimated_tokens: u64
+    pub redacted: u64
+    pub content: str
+}
+
+@derive(std.Json)
+pub struct SkippedFile {
+    pub path: str
+    pub reason: str
+}
+
+@derive(std.Json)
+pub struct PackReport {
+    pub tool: str
+    pub version: str
+    pub root: str
+    pub files: Vec<PackFile>
+    pub skipped: Vec<SkippedFile>
+    pub total_bytes: u64
+    pub estimated_tokens: u64
+    pub redacted_count: u64
+    pub ignored_count: u64
+}
+
+// ─── glob + ignore handling ─────────────────────────────────────────────
+
+fn is_token_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        c == 95 || c == 45 || c == 46 || c == 47 || c == 43
+}
+
+fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        if c >= 65 && c <= 90 { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+fn glob_match_rec(p: [u8], s: [u8], pi: u64, si: u64) -> bool {
+    if pi >= p.len() { return si >= s.len() }
+    let pc = p[pi]
+    if pc == 42 { // '*'
+        let double_star = pi + 1 < p.len() && p[pi + 1] == 42
+        if double_star {
+            let next = pi + 2
+            if next < p.len() && p[next] == 47 { next += 1 }
+            let j = si
+            while j <= s.len() {
+                if glob_match_rec(p, s, next, j) { return true }
+                j += 1
+            }
+            return false
+        }
+        let j = si
+        while j <= s.len() {
+            if glob_match_rec(p, s, pi + 1, j) { return true }
+            if j < s.len() && s[j] == 47 { break }
+            j += 1
+        }
+        return false
+    }
+    if pc == 63 { // '?'
+        if si < s.len() && s[si] != 47 {
+            return glob_match_rec(p, s, pi + 1, si + 1)
+        }
+        return false
+    }
+    if si < s.len() && pc == s[si] {
+        return glob_match_rec(p, s, pi + 1, si + 1)
+    }
+    false
+}
+
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p = std.bytes.of_str(pattern)
+    let s = std.bytes.of_str(text)
+    glob_match_rec(p, s, 0, 0)
+}
+
+fn parse_gitignore(text: str) -> Vec<IgnoreRule> {
+    let rules: Vec<IgnoreRule> = Vec.new<IgnoreRule>()
+    for raw in text.split("\n") {
+        let line = raw.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let negated = false
+        let body = line.clone()
+        if body.starts_with("!") {
+            negated = true
+            body = body[1..].clone()
+        }
+        let dir_only = false
+        if body.ends_with("/") {
+            dir_only = true
+            body = body[0..body.len() - 1].clone()
+        }
+        if body.is_empty() { continue }
+        if body.starts_with("/") {
+            body = body[1..].clone()
+        }
+        if body.is_empty() { continue }
+        rules.push(IgnoreRule { pattern: body.clone(), negated, dir_only })
+    }
+    rules
+}
+
+fn ignore_rule_matches(rule: IgnoreRule, rel: str, name: str, is_dir: bool) -> bool {
+    if rule.dir_only && !is_dir { return false }
+    let pat = rule.pattern
+    if pat.contains("/") {
+        if glob_match(pat, rel) { return true }
+        if !pat.ends_with("/**") && glob_match("${pat}/**", rel) { return true }
+        return false
+    }
+    if glob_match(pat, name) { return true }
+    if is_dir && glob_match(pat, rel) { return true }
+    false
+}
+
+fn ignored_by_rules(rules: Vec<IgnoreRule>, rel: str, name: str, is_dir: bool) -> bool {
+    let ignored = false
+    for rule in rules {
+        if ignore_rule_matches(rule, rel, name, is_dir) {
+            ignored = !rule.negated
+        }
+    }
+    ignored
+}
+
+fn default_skip_dir(name: str) -> bool {
+    let n = to_ascii_lower(name)
+    n == ".git" || n == "node_modules" || n == "target" || n == "dist" || n == "out" ||
+        n == ".next" || n == ".blood" || n == ".cache" || n == "coverage" ||
+        n == "__pycache__" || n == ".venv" || n == "venv" || n == "vendor" ||
+        n == ".idea" || n == ".vscode" || n == "build"
+}
+
+fn default_skip_file(name: str) -> bool {
+    let n = to_ascii_lower(name)
+    n == ".env" || n.starts_with(".env.") || n == "package-lock.json" ||
+        n == "pnpm-lock.yaml" || n == "yarn.lock" || n == "cargo.lock" ||
+        n == "poetry.lock" || n == "composer.lock" || n == "gemfile.lock" ||
+        n == "id_rsa" || n == "id_ed25519" || n.ends_with(".pem") ||
+        n.ends_with(".key") || n.ends_with(".p12") || n.ends_with(".pfx") ||
+        n.ends_with(".min.js") || n.ends_with(".map")
+}
+
+// ─── directory walk ─────────────────────────────────────────────────────
+
+fn join_rel(base: str, name: str) -> str {
+    if base.is_empty() { name.clone() } else { "${base}/${name}" }
+}
+
+fn walk_dir(root: str, rel: str, rules: Vec<IgnoreRule>, opts: PackOptions) -> WalkResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = WalkResult { files: Vec.new<str>(), skipped: Vec.new<SkippedFile>(), ignored_count: 0 }
+    let full = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(full)?
+    for entry in entries {
+        let name = entry.name.clone()
+        let is_dir = entry.kind == .Dir
+        if entry.kind == .Symlink || entry.kind == .Other { continue }
+        if (entry.hidden || name.starts_with(".")) && !opts.include_hidden {
+            out.ignored_count += 1
+            continue
+        }
+        let child_rel = join_rel(rel, name)
+        if is_dir {
+            if default_skip_dir(name) || ignored_by_rules(rules, child_rel, name, true) {
+                out.ignored_count += 1
+                continue
+            }
+            let sub = walk_dir(root, child_rel, rules, opts)?
+            out.ignored_count += sub.ignored_count
+            for f in sub.files { out.files.push(f.clone()) }
+            for s in sub.skipped { out.skipped.push(SkippedFile { path: s.path.clone(), reason: s.reason.clone() }) }
+        } else if entry.kind == .File {
+            if default_skip_file(name) || ignored_by_rules(rules, child_rel, name, false) {
+                out.ignored_count += 1
+                continue
+            }
+            out.files.push(child_rel)
+        }
+    }
+    out
+}
+
+// ─── text helpers ───────────────────────────────────────────────────────
+
+pub fn estimate_tokens(text: str) -> u64 {
+    (text.len() + 3) / 4
+}
+
+fn count_lines(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let b = std.bytes.of_str(text)
+    let lines: u64 = 1
+    for i in 0..b.len() {
+        if b[i] == 10 { lines += 1 }
+    }
+    if b[b.len() - 1] == 10 { lines - 1 } else { lines }
+}
+
+fn decode_text(bytes: Vec<u8>) -> Option<str> {
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 { return .None }
+    }
+    try { .Some(std.bytes.to_str(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+fn language_for_path(path: str) -> str {
+    let ext_raw = try { std.path.extension(path)? } catch { std.NotFound { .. } => "" }
+    let ext = to_ascii_lower(ext_raw)
+    if ext == "blood" { return "blood" }
+    if ext == "rs" { return "rust" }
+    if ext == "js" || ext == "mjs" || ext == "cjs" { return "javascript" }
+    if ext == "ts" { return "typescript" }
+    if ext == "tsx" { return "tsx" }
+    if ext == "jsx" { return "jsx" }
+    if ext == "py" { return "python" }
+    if ext == "go" { return "go" }
+    if ext == "java" { return "java" }
+    if ext == "kt" { return "kotlin" }
+    if ext == "swift" { return "swift" }
+    if ext == "c" || ext == "h" { return "c" }
+    if ext == "cpp" || ext == "cc" || ext == "hpp" { return "cpp" }
+    if ext == "cs" { return "csharp" }
+    if ext == "rb" { return "ruby" }
+    if ext == "php" { return "php" }
+    if ext == "sh" || ext == "bash" || ext == "zsh" { return "bash" }
+    if ext == "json" { return "json" }
+    if ext == "jsonc" { return "jsonc" }
+    if ext == "yml" || ext == "yaml" { return "yaml" }
+    if ext == "toml" { return "toml" }
+    if ext == "md" || ext == "mdx" { return "markdown" }
+    if ext == "html" || ext == "htm" { return "html" }
+    if ext == "css" { return "css" }
+    if ext == "scss" { return "scss" }
+    if ext == "sql" { return "sql" }
+    if ext == "xml" { return "xml" }
+    if ext == "csv" { return "csv" }
+    if ext == "txt" { return "text" }
+    return "text"
+}
+
+// ─── secret redaction ───────────────────────────────────────────────────
+
+fn is_sensitive_key(token: str) -> bool {
+    let t = to_ascii_lower(token)
+    t == "password" || t == "passwd" || t == "secret" || t == "token" ||
+        t == "api_key" || t == "apikey" || t == "api-key" || t == "access_key" ||
+        t == "accesskey" || t == "access-token" || t == "access_token" ||
+        t == "auth_token" || t == "auth-token" || t == "private_key" ||
+        t == "private-key" || t == "client_secret" || t == "client-secret" ||
+        t.ends_with("_token") || t.ends_with("-token") ||
+        t.ends_with("_secret") || t.ends_with("-secret") ||
+        t.ends_with("_password") || t.ends_with("-password")
+}
+
+fn looks_like_secret(token: str) -> bool {
+    if token.len() < 8 { return false }
+    token.starts_with("sk-") || token.starts_with("sk_") ||
+        token.starts_with("ghp_") || token.starts_with("gho_") ||
+        token.starts_with("ghu_") || token.starts_with("ghs_") ||
+        token.starts_with("github_pat_") || token.starts_with("glpat-") ||
+        token.starts_with("AIza") || token.starts_with("xoxb-") ||
+        token.starts_with("xoxp-") || token.starts_with("AKIA") ||
+        token.starts_with("npm_") || token.starts_with("pypi-") ||
+        token.starts_with("hf_") || token.starts_with("eyJ")
+}
+
+fn redact_line(line: str) -> RedactResult {
+    let bytes = std.bytes.of_str(line)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let count: u64 = 0
+    let i: u64 = 0
+    let pending_key = false
+    let expect_value = false
+    while i < bytes.len() {
+        let c = bytes[i]
+        if is_token_byte(c) {
+            let start = i
+            while i < bytes.len() && is_token_byte(bytes[i]) { i += 1 }
+            let tok = std.bytes.to_str(bytes[start..i]) ?? ""
+            let redact = false
+            if expect_value {
+                redact = true
+                expect_value = false
+            } else if looks_like_secret(tok) {
+                redact = true
+            }
+            if redact {
+                out.push_str("<REDACTED>")
+                count += 1
+                pending_key = false
+            } else {
+                out.push_str(tok)
+                pending_key = is_sensitive_key(tok)
+            }
+            continue
+        }
+        if pending_key {
+            if c == 61 || c == 58 {
+                expect_value = true
+                pending_key = false
+            } else if !(c == 32 || c == 9 || c == 34 || c == 39 || c == 96 || c == 91 || c == 123) {
+                pending_key = false
+            }
+        } else if expect_value && !(c == 32 || c == 9 || c == 34 || c == 39 || c == 96) {
+            expect_value = false
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    RedactResult { text: out.to_str() ?? "", count }
+}
+
+pub fn redact_secrets(text: str) -> RedactResult {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let total: u64 = 0
+    let in_key = false
+    let parts = text.split("\n")
+    for idx in 0..parts.len() {
+        if idx > 0 { out.push_str("\n") }
+        let line = parts[idx]
+        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            out.push_str("[REDACTED PRIVATE KEY]")
+            total += 1
+            in_key = true
+        } else if in_key {
+            if line.contains("-----END ") { in_key = false }
+        } else {
+            let r = redact_line(line)
+            out.push_str(r.text)
+            total += r.count
+        }
+    }
+    RedactResult { text: out.to_str() ?? "", count: total }
+}
+
+// ─── pack building + rendering ──────────────────────────────────────────
+
+pub fn build_report(opts: PackOptions) -> PackReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rules: Vec<IgnoreRule> = Vec.new<IgnoreRule>()
+    let ignore_path = std.path.join(opts.root, ".gitignore")
+    let has_ignore = std.sys.Fs.exists(ignore_path) ?? false
+    if has_ignore {
+        let ignore_text = std.sys.Fs.read_text(ignore_path) ?? ""
+        if !ignore_text.is_empty() { rules = parse_gitignore(ignore_text) }
+    }
+    let walked = walk_dir(opts.root, "", rules, opts)?
+    let files_paths = walked.files
+    files_paths.sort()
+    let files: Vec<PackFile> = Vec.new<PackFile>()
+    let skipped: Vec<SkippedFile> = Vec.new<SkippedFile>()
+    for s in walked.skipped { skipped.push(SkippedFile { path: s.path.clone(), reason: s.reason.clone() }) }
+    let total_bytes: u64 = 0
+    let total_tokens: u64 = 0
+    let redacted_count: u64 = 0
+    for rel in files_paths {
+        let full = std.path.join(opts.root, rel)
+        let stat = std.sys.Fs.stat(full) ?? std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+        if stat.len > opts.max_file_bytes {
+            skipped.push(SkippedFile { path: rel.clone(), reason: "file too large" })
+            continue
+        }
+        let bytes = std.sys.Fs.read(full)?
+        let decoded = decode_text(bytes)
+        if decoded is .None {
+            skipped.push(SkippedFile { path: rel.clone(), reason: "binary or invalid UTF-8" })
+            continue
+        }
+        let text = (decoded ?? "").clone()
+        let content = text.clone()
+        let redacted: u64 = 0
+        if opts.redact {
+            let rr = redact_secrets(text)
+            content = rr.text
+            redacted = rr.count
+        }
+        let tokens = estimate_tokens(content)
+        if opts.max_tokens > 0 && total_tokens + tokens > opts.max_tokens {
+            skipped.push(SkippedFile { path: rel.clone(), reason: "token budget reached" })
+            continue
+        }
+        let bytes_len = content.len()
+        total_bytes += bytes_len
+        total_tokens += tokens
+        redacted_count += redacted
+        files.push(PackFile {
+            path: rel.clone(),
+            language: language_for_path(rel),
+            bytes: bytes_len,
+            lines: count_lines(content),
+            estimated_tokens: tokens,
+            redacted,
+            content: content.clone(),
+        })
+    }
+    let root_name = if opts.root == "." { "current directory" } else { try { std.path.file_name(opts.root)? } catch { std.NotFound { .. } => opts.root.clone() } }
+    PackReport {
+        tool: "bloodpack",
+        version: VERSION,
+        root: root_name,
+        files,
+        skipped,
+        total_bytes,
+        estimated_tokens: total_tokens,
+        redacted_count,
+        ignored_count: walked.ignored_count,
+    }
+}
+
+pub fn render_markdown(report: PackReport, opts: PackOptions) -> str {
+    let out = std.bytes.Bytes.with_capacity(report.total_bytes + 4096)
+    out.push_str("# Repository Pack: ${report.root}\n\n")
+    out.push_str("Generated by **BloodPack v${VERSION}** · ${report.files.len()} files · ${report.total_bytes} bytes · ~${report.estimated_tokens} tokens\n\n")
+    if opts.redact {
+        out.push_str("> Secrets redacted: yes (${report.redacted_count} value(s)) · Skipped: ${report.skipped.len()} · Ignored: ${report.ignored_count}\n\n")
+    } else {
+        out.push_str("> Secrets redacted: **no** · Skipped: ${report.skipped.len()} · Ignored: ${report.ignored_count}\n\n")
+    }
+    out.push_str("## File tree\n\n")
+    let tree_limit: u64 = 240
+    let count = report.files.len()
+    let shown: u64 = 0
+    for f in report.files {
+        if shown >= tree_limit {
+            out.push_str("- … ${count - shown} more file(s) omitted\n")
+            break
+        }
+        out.push_str("- `${f.path}`\n")
+        shown += 1
+    }
+    out.push_str("\n## Files\n\n")
+    for f in report.files {
+        out.push_str("### ${f.path}\n\n")
+        out.push_str("_${f.language} · ${f.lines} lines · ${f.bytes} bytes · ~${f.estimated_tokens} tokens")
+        if f.redacted > 0 { out.push_str(" · ${f.redacted} secret(s) redacted") }
+        out.push_str("_\n\n")
+        let fence = if f.content.contains("```") { "~~~~" } else { "```" }
+        out.push_str(fence)
+        out.push_str(f.language)
+        out.push_str("\n")
+        out.push_str(f.content)
+        if !f.content.ends_with("\n") { out.push_str("\n") }
+        out.push_str(fence)
+        out.push_str("\n\n")
+    }
+    if report.skipped.len() > 0 {
+        out.push_str("## Skipped files\n\n")
+        for s in report.skipped { out.push_str("- `${s.path}` — ${s.reason}\n") }
+        out.push_str("\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn render_json(report: PackReport) -> str {
+    let raw = std.json.encode(report)
+    std.json.format_pretty(raw) ?? raw
+}
+
+// ─── CLI ────────────────────────────────────────────────────────────────
+
+fn print_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(
+        r#"BloodPack — pack a repository into LLM-friendly context.
+
+USAGE:
+  bloodpack [PATH] [OPTIONS]
+  bloodpack mcp
+
+OPTIONS:
+  -o, --output PATH       Write output to a file (default: stdout)
+  --max-tokens N          Stop adding files after ~N estimated tokens (default: unlimited)
+  --max-file-bytes N      Skip files larger than N bytes (default: 1000000)
+  --json                  Emit structured JSON instead of Markdown
+  --format FORMAT         markdown (default) or json
+  --no-redact             Disable secret redaction
+  --hidden                Include hidden files/directories
+  -h, --help              Show this help
+  --version               Show version
+
+EXAMPLES:
+  bloodpack . -o context.md
+  bloodpack ./src --max-tokens 50000 --json
+  bloodpack mcp
+"#
+    )
+}
+
+fn parse_u64_arg(value: str, fallback: u64) -> u64 {
+    std.num.parse_u64(value.trim()) ?? fallback
+}
+
+fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if args.len() == 0 {
+        print_help()
+        return 0
+    }
+    if args[0] == "mcp" || args[0] == "--mcp" {
+        return run_mcp_server()
+    }
+    let opts = PackOptions {}
+    let i: u64 = 0
+    let saw_path = false
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_help()
+            return 0
+        }
+        if arg == "--version" {
+            std.sys.Stdio.write_out(std.bytes.of_str("bloodpack ${VERSION}\n"))?
+            return 0
+        }
+        if arg == "--mcp" {
+            return run_mcp_server()
+        }
+        if arg == "--json" {
+            opts.format = "json"
+            i += 1
+            continue
+        }
+        if arg == "--no-redact" {
+            opts.redact = false
+            i += 1
+            continue
+        }
+        if arg == "--hidden" {
+            opts.include_hidden = true
+            i += 1
+            continue
+        }
+        if arg == "-o" || arg == "--output" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bloodpack: missing value for ${arg}")
+                return 2
+            }
+            opts.output = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--max-tokens" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bloodpack: missing value for --max-tokens")
+                return 2
+            }
+            opts.max_tokens = parse_u64_arg(args[i + 1], 0)
+            i += 2
+            continue
+        }
+        if arg == "--max-file-bytes" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bloodpack: missing value for --max-file-bytes")
+                return 2
+            }
+            opts.max_file_bytes = parse_u64_arg(args[i + 1], 1_000_000)
+            i += 2
+            continue
+        }
+        if arg == "--format" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("bloodpack: missing value for --format")
+                return 2
+            }
+            opts.format = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg.starts_with("-") {
+            std.sys.Stdio.eprintln("bloodpack: unknown option ${arg}")
+            return 2
+        }
+        if !saw_path {
+            opts.root = arg.clone()
+            saw_path = true
+            i += 1
+            continue
+        }
+        std.sys.Stdio.eprintln("bloodpack: unexpected argument ${arg}")
+        return 2
+    }
+    let exists = std.sys.Fs.exists(opts.root) ?? false
+    if !exists {
+        std.sys.Stdio.eprintln("bloodpack: path not found: ${opts.root}")
+        return 2
+    }
+    let stat = std.sys.Fs.stat(opts.root) ?? std.sys.Stat { kind: .Dir, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+    if stat.kind != .Dir {
+        std.sys.Stdio.eprintln("bloodpack: path is not a directory: ${opts.root}")
+        return 2
+    }
+    let report = build_report(opts) ?? PackReport { tool: "bloodpack", version: VERSION, root: "", files: Vec.new<PackFile>(), skipped: Vec.new<SkippedFile>(), total_bytes: 0, estimated_tokens: 0, redacted_count: 0, ignored_count: 0 }
+    let format = to_ascii_lower(opts.format)
+    let output = if format == "json" {
+        render_json(report)
+    } else {
+        render_markdown(report, opts)
+    }
+    if opts.output.is_empty() {
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+    } else {
+        std.sys.Fs.write(opts.output, std.bytes.of_str(output))?
+    }
+    std.sys.Stdio.eprintln("bloodpack: packed ${report.files.len()} files · ${report.total_bytes} bytes · ~${report.estimated_tokens} tokens · skipped ${report.skipped.len()} · ignored ${report.ignored_count} · redacted ${report.redacted_count}")
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try { run_cli(args)? } catch { _ => 1 }
+    }
+}
+
+// ─── MCP server ─────────────────────────────────────────────────────────
+
+@derive(std.Json)
+pub struct PackRequest {
+    pub path: str
+    pub max_tokens: Option<u64>
+    pub max_file_bytes: Option<u64>
+    pub redact: Option<bool>
+    pub format: Option<str>
+}
+
+fn pack_request(req: PackRequest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opts = PackOptions {
+        root: req.path.clone(),
+        max_tokens: req.max_tokens ?? 0,
+        max_file_bytes: req.max_file_bytes ?? 1_000_000,
+        redact: req.redact ?? true,
+        format: (req.format ?? "markdown").clone(),
+        include_hidden: false,
+        output: "",
+    }
+    let report = build_report(opts)?
+    let fmt = to_ascii_lower(opts.format)
+    if fmt == "json" { render_json(report) } else { render_markdown(report, opts) }
+}
+
+fn run_mcp_server() -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    try {
+        let schema = mcp.Schema.parse(
+            r#"{"type":"object","properties":{"path":{"type":"string","description":"Repository or directory path to pack"},"max_tokens":{"type":"integer","description":"Approximate token budget (0 or omit for unlimited)"},"max_file_bytes":{"type":"integer","description":"Skip files larger than this many bytes"},"redact":{"type":"boolean","description":"Redact secrets (default true)"},"format":{"type":"string","description":"markdown (default) or json"}},"required":["path"]}"#
+        )?
+        let catalog = mcp.Catalog.new(
+            tools: [mcp.Tool.new("pack_repository", "Pack a repository or directory into token-efficient Markdown or JSON context for LLMs. Respects root .gitignore, skips binaries/large/generated files, and redacts secrets by default.", move schema)],
+        )?
+        let session = mcp.Session.new(mcp.Session.Config.new("bloodpack", VERSION.clone()), move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        while runner.next(mut session)? is .Some(event) {
+            match move event {
+                .CallTool(call) => {
+                    let out = if call.name == "pack_repository" {
+                        match try call.decode<PackRequest>() {
+                            .Ok(req) => {
+                                match try pack_request(req) {
+                                    .Ok(md) => mcp.Tool.Result.text(move md),
+                                    .Err(err) => mcp.Tool.Result.error("failed to pack: ${err}"),
+                                }
+                            }
+                            .Err(bad) => mcp.Tool.Result.error("invalid arguments: ${bad}"),
+                        }
+                    } else {
+                        mcp.Tool.Result.error("unknown tool: ${call.name}")
+                    }
+                    let _ = session.reply_tool(call.id, move out)
+                }
+                _ => ()
+            }
+        }
+        0
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("bloodpack mcp: ${message}"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("bloodpack mcp: ${message}"); 1 }
+    }
+}
+
+// ─── tests ──────────────────────────────────────────────────────────────
+
+test "glob matcher basics" {
+    assert glob_match("*.log", "app.log")
+    assert !glob_match("*.log", "app.txt")
+    assert glob_match("dist/**", "dist/app.js")
+    assert glob_match("**/*.ts", "src/app.ts")
+    assert glob_match("src/?pp.ts", "src/app.ts")
+}
+
+test "secret redaction covers common tokens and keys" {
+    let raw = "const key = \"sk-1234567890abcdefghij\"\npassword = hunter2\ncurl -H \"Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\"\nnormal text stays\n-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
+    let r = redact_secrets(raw)
+    assert !r.text.contains("sk-1234567890abcdefghij")
+    assert !r.text.contains("hunter2")
+    assert !r.text.contains("eyJhbGciOiJIUzI1NiJ9")
+    assert r.text.contains("normal text stays")
+    assert r.text.contains("<REDACTED>")
+    assert r.text.contains("[REDACTED PRIVATE KEY]")
+    assert r.count >= 3
+}
+
+test "token estimate and language detection" {
+    assert estimate_tokens("abcdefgh") == 2
+    assert language_for_path("src/main.blood") == "blood"
+    assert language_for_path("README.md") == "markdown"
+    assert language_for_path("unknown.xyz") == "text"
+}
+
+test "pack a temporary directory with redaction and gitignore" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/bloodpack-test-project"
+        try { std.sys.Fs.remove_tree(dir)? } catch { _ => () }
+        std.sys.Fs.make_dir_all("${dir}/src")?
+        std.sys.Fs.write("${dir}/.gitignore", std.bytes.of_str("ignored.txt\n"))?
+        std.sys.Fs.write("${dir}/README.md", std.bytes.of_str("# Demo\n\nHello BloodPack\n"))?
+        std.sys.Fs.write("${dir}/src/app.blood", std.bytes.of_str("const key = \"sk-testsecret1234567890\"\n"))?
+        std.sys.Fs.write("${dir}/ignored.txt", std.bytes.of_str("should not appear\n"))?
+        let opts = PackOptions { root: dir, max_tokens: 0, max_file_bytes: 1_000_000, redact: true, include_hidden: false, output: "", format: "markdown" }
+        let report = build_report(opts)?
+        assert report.files.len() == 2
+        assert report.total_bytes > 0
+        assert report.estimated_tokens > 0
+        assert report.redacted_count >= 1
+        assert report.ignored_count >= 1
+        let md = render_markdown(report, opts)
+        assert md.contains("# Repository Pack: bloodpack-test-project")
+        assert md.contains("`src/app.blood`")
+        assert md.contains("<REDACTED>")
+        assert !md.contains("sk-testsecret1234567890")
+        assert !md.contains("should not appear")
+        let js = render_json(report)
+        assert js.contains("\"files\"")
+        assert js.contains("README.md")
+    }
+}
